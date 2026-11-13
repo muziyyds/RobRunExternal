@@ -173,7 +173,9 @@ static int config_load_at(const wchar_t* path, BR_Config* config) {
         }
 
         char* end;
-        long number = strtol(value, &end, 10);
+        long number = value[0] == '0' && (value[1] == 'x' || value[1] == 'X')
+            ? strtol(value, &end, 16)
+            : strtol(value, &end, 10);
         if (end == value || *end) continue;
 
         /* Settings renamed after the first public build. */

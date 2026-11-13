@@ -174,7 +174,7 @@ function Build-Overlay {
         $objects + @((Join-Path $objDir 'app.res'),
         'kernel32.lib', 'user32.lib', 'gdi32.lib', 'comctl32.lib', 'advapi32.lib',
         'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'shell32.lib', 'winmm.lib',
-        'd3d11.lib', 'dxgi.lib', 'd2d1.lib', 'dwrite.lib', 'dcomp.lib',
+        'dwmapi.lib', 'd3d11.lib', 'dxgi.lib', 'd2d1.lib', 'dwrite.lib', 'dcomp.lib',
         'd3dcompiler.lib', 'dbghelp.lib',
         "/LIBPATH:$webviewDir\lib\x64", 'WebView2Loader.dll.lib')
     Invoke-Native 'link.exe' $linkArgs

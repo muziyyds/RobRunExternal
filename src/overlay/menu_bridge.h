@@ -12,7 +12,7 @@ extern "C" {
 #endif
 
 #define BR_MAGIC 0x57444D31u
-#define BR_VERSION 14u
+#define BR_VERSION 16u
 #define BR_COLOR_COUNT 15
 
 /* Shared schema for the WebView, defaults and on-disk settings.
@@ -65,7 +65,10 @@ extern "C" {
     X(show_crouch, 0, 0, 1) \
     X(show_health, 0, 0, 1) \
     X(show_vehicle_markers, 0, 0, 1) \
-    X(show_vehicle_occupants, 0, 0, 1)
+    X(show_vehicle_occupants, 0, 0, 1) \
+    X(ui_accent, 5017087, 0, 16777215) \
+    X(ui_bg, 658966, 0, 16777215) \
+    X(ui_opacity, 82, 20, 100)
 
 typedef struct BR_Config {
     unsigned int magic, version;

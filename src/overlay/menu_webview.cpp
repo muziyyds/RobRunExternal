@@ -21,9 +21,80 @@
 #include <rpc.h>
 #include <rpcndr.h>
 #include <combaseapi.h>
+#include <dwmapi.h>
 #include "WebView2.h"
 #include "wv2_cb_impl.h"
 #pragma comment(lib, "WebView2Loader.dll.lib")
+#pragma comment(lib, "dwmapi.lib")
+
+/* The host window paints the page over a DWM acrylic surface. WebView2 is
+ * told to use a transparent background so the HTML glass layers and the
+ * desktop blur behind the window composite together. */
+enum {
+    RR_WCA_ACCENT_POLICY = 19,
+    RR_ACCENT_ENABLE_ACRYLICBLURBEHIND = 4
+};
+
+typedef struct RR_ACCENT_POLICY {
+    int state;
+    int flags;
+    unsigned int gradient_color;
+    int animation_id;
+} RR_ACCENT_POLICY;
+
+typedef struct RR_WINCOMPOSITIONATTRIBDATA {
+    int attribute;
+    PVOID data;
+    SIZE_T size;
+} RR_WINCOMPOSITIONATTRIBDATA;
+
+typedef BOOL (WINAPI* RR_SET_COMPOSITION_ATTRIBUTE)(HWND, RR_WINCOMPOSITIONATTRIBDATA*);
+
+static bool refresh_acrylic(HWND hwnd) {
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (!user32) return false;
+    auto set_attribute = reinterpret_cast<RR_SET_COMPOSITION_ATTRIBUTE>(
+        GetProcAddress(user32, "SetWindowCompositionAttribute"));
+    if (!set_attribute) return false;
+
+    BR_Config* config = br_get();
+    unsigned int rgb = (unsigned int)config->ui_bg & 0xFFFFFFu;
+    int opacity = config->ui_opacity;
+    if (opacity < 20) opacity = 20;
+    if (opacity > 100) opacity = 100;
+
+    /* The page paints its own translucent background. Keep the acrylic tint
+     * lighter than the configured opacity so the desktop blur remains
+     * readable at low values. */
+    unsigned int alpha = (unsigned int)(opacity * 255 / 100);
+    alpha = alpha * 3 / 5;
+
+    unsigned int red = rgb & 0xFFu;
+    unsigned int green = (rgb >> 8) & 0xFFu;
+    unsigned int blue = (rgb >> 16) & 0xFFu;
+
+    RR_ACCENT_POLICY policy = {};
+    policy.state = RR_ACCENT_ENABLE_ACRYLICBLURBEHIND;
+    policy.flags = 0;
+    /* AABBGGRR: menu background colour under the page. */
+    policy.gradient_color = (alpha << 24) | (blue << 16) | (green << 8) | red;
+
+    RR_WINCOMPOSITIONATTRIBDATA data = { RR_WCA_ACCENT_POLICY, &policy,
+                                         sizeof(policy) };
+    return set_attribute(hwnd, &data) != FALSE;
+}
+
+static bool enable_window_effects(HWND hwnd) {
+    BOOL dark = TRUE;
+    DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */,
+                          &dark, sizeof(dark));
+
+    int corner = 2; /* DWMWCP_ROUND */
+    DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */,
+                          &corner, sizeof(corner));
+
+    return refresh_acrylic(hwnd);
+}
 
 static HWND g_hwnd = NULL;
 static ICoreWebView2Environment* g_env = nullptr;
@@ -39,6 +110,11 @@ static bool g_page_ready = false;
 static HRESULT g_start_error = S_OK;
 static HWND g_previous_foreground = NULL;
 static POINT g_drag_origin = { 0, 0 };
+static bool g_acrylic = false;
+
+static void update_acrylic(void) {
+    if (g_acrylic && g_hwnd) refresh_acrylic(g_hwnd);
+}
 
 static const int MENU_WIDTH = 976;
 static const int MENU_HEIGHT = 640;
@@ -138,8 +214,13 @@ static HRESULT STDMETHODCALLTYPE message_received(
     if (command == "set") {
         size_t key_end = body.find(':');
         int value = 0;
-        if (key_end != std::string::npos && parse_int(body.substr(key_end + 1), &value))
-            br_config_set(config, body.substr(0, key_end).c_str(), value);
+        if (key_end != std::string::npos) {
+            std::string key = body.substr(0, key_end);
+            if (parse_int(body.substr(key_end + 1), &value) &&
+                br_config_set(config, key.c_str(), value) &&
+                (key == "ui_bg" || key == "ui_opacity"))
+                update_acrylic();
+        }
     } else if (command == "col") {
         int index, red, green, blue;
         if (sscanf(body.c_str(), "%d:%d,%d,%d", &index, &red, &green, &blue) == 4 &&
@@ -155,6 +236,7 @@ static HRESULT STDMETHODCALLTYPE message_received(
                                      : "toast:Could not save RobRun.ini");
         } else if (body == "load") {
             if (br_config_load()) {
+                update_acrylic();
                 wv_send("state:" + build_state_json(config));
                 wv_send("toast:Settings loaded");
             } else {
@@ -194,6 +276,27 @@ static LRESULT WINAPI menu_window_proc(HWND hwnd, UINT message, WPARAM wparam, L
     case WM_DESTROY:
         PostQuitMessage(0);
         break;
+    case WM_SIZE:
+        if (g_controller) {
+            RECT bounds;
+            GetClientRect(hwnd, &bounds);
+            g_controller->put_Bounds(bounds);
+        }
+        break;
+    case WM_DPICHANGED: {
+        RECT* const prcNewWindow = (RECT*)lparam;
+        SetWindowPos(hwnd, NULL,
+            prcNewWindow->left, prcNewWindow->top,
+            prcNewWindow->right - prcNewWindow->left,
+            prcNewWindow->bottom - prcNewWindow->top,
+            SWP_NOZORDER | SWP_NOACTIVATE);
+        if (g_controller) {
+            RECT bounds;
+            GetClientRect(hwnd, &bounds);
+            g_controller->put_Bounds(bounds);
+        }
+        return 0;
+    }
     case WM_PAINT: {
         PAINTSTRUCT paint;
         HDC dc = BeginPaint(hwnd, &paint);
@@ -242,6 +345,24 @@ static HRESULT controller_ready(HRESULT hr, ICoreWebView2Controller* controller)
 
     g_controller = controller;
     g_controller->AddRef();
+
+    /* Transparent only when the acrylic surface is available; otherwise keep
+     * an opaque dark page so the menu never shows a white flash. */
+    ICoreWebView2Controller2* controller2 = nullptr;
+    if (SUCCEEDED(g_controller->QueryInterface(
+            __uuidof(ICoreWebView2Controller2),
+            reinterpret_cast<void**>(&controller2))) && controller2) {
+        COREWEBVIEW2_COLOR background = {};
+        if (!g_acrylic) {
+            unsigned int rgb = (unsigned int)br_get()->ui_bg & 0xFFFFFFu;
+            background.A = 255;
+            background.R = (BYTE)((rgb >> 16) & 0xFFu);
+            background.G = (BYTE)((rgb >> 8) & 0xFFu);
+            background.B = (BYTE)(rgb & 0xFFu);
+        }
+        controller2->put_DefaultBackgroundColor(background);
+        controller2->Release();
+    }
 
     RECT bounds;
     GetClientRect(g_hwnd, &bounds);
@@ -321,12 +442,37 @@ static DWORD WINAPI menu_thread(LPVOID unused) {
 
     WNDCLASSEXW window_class = { 0 };
     window_class.cbSize = sizeof(window_class);
-    window_class.style = CS_CLASSDC;
+    window_class.style = CS_CLASSDC | CS_DROPSHADOW;
     window_class.lpfnWndProc = menu_window_proc;
     window_class.hInstance = GetModuleHandleW(NULL);
     window_class.lpszClassName = L"RobRunMenuWindow";
     window_class.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     RegisterClassExW(&window_class);
+
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32) {
+        typedef BOOL (WINAPI* SetProcessDpiAwarenessContextFn)(HANDLE);
+        auto set_dpi_context = reinterpret_cast<SetProcessDpiAwarenessContextFn>(
+            GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
+        if (set_dpi_context) {
+            set_dpi_context((HANDLE)-4 /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */);
+        } else {
+            typedef BOOL (WINAPI* SetProcessDPIAwareFn)();
+            auto set_dpi_aware = reinterpret_cast<SetProcessDPIAwareFn>(
+                GetProcAddress(user32, "SetProcessDPIAware"));
+            if (set_dpi_aware) set_dpi_aware();
+        }
+    }
+
+    int dpi = 96;
+    if (user32) {
+        typedef UINT (WINAPI* GetDpiForSystemFn)();
+        auto get_dpi_system = reinterpret_cast<GetDpiForSystemFn>(
+            GetProcAddress(user32, "GetDpiForSystem"));
+        if (get_dpi_system) dpi = (int)get_dpi_system();
+    }
+    int width = MulDiv(MENU_WIDTH, dpi, 96);
+    int height = MulDiv(MENU_HEIGHT, dpi, 96);
 
     int screen_width = GetSystemMetrics(SM_CXSCREEN);
     int screen_height = GetSystemMetrics(SM_CYSCREEN);
@@ -334,15 +480,17 @@ static DWORD WINAPI menu_thread(LPVOID unused) {
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         window_class.lpszClassName, L"RobRun",
         WS_POPUP,
-        screen_width / 2 - MENU_WIDTH / 2,
-        (screen_height - MENU_HEIGHT) / 2,
-        MENU_WIDTH, MENU_HEIGHT,
+        screen_width / 2 - width / 2,
+        (screen_height - height) / 2,
+        width, height,
         NULL, NULL, window_class.hInstance, NULL);
     if (!g_hwnd) {
         UnregisterClassW(window_class.lpszClassName, window_class.hInstance);
         CoUninitialize();
         return 1;
     }
+
+    g_acrylic = enable_window_effects(g_hwnd);
 
     wchar_t data_directory[MAX_PATH];
     DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", data_directory,
